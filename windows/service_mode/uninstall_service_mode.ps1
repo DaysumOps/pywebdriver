@@ -59,7 +59,7 @@ Get-CimInstance Win32_Process -Filter "Name='pywebdriver.exe'" |
         $_.ExecutablePath -eq $exePath -and
         $_.CommandLine -notmatch '--supervisor'
     } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
 # Remove logs and the user-owned TLS certificate/key. Resolve the interactive
 # user's profile in case UAC elevated with a different administrator account.

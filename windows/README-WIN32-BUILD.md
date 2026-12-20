@@ -1,7 +1,8 @@
 # Windows 32-bit build notes
 
 This tree builds Pywebdriver 3.0.23 as a 32-bit Windows application and creates
-an Inno Setup installer with a bundled 32-bit Ghostscript prerequisite.
+an Inno Setup installer. Ghostscript is an optional on-demand fallback, not a
+bundled prerequisite.
 
 ## Printing fix
 
@@ -11,14 +12,16 @@ printer without temporarily changing the system default and is the path
 expected by user-session printer drivers such as Universal Document Converter
 and VFDPrinter.
 
-If the shell print action fails, Pywebdriver retries with Ghostscript's
-`mswinpr2` device. The Pywebdriver application must run in the signed-in
+If the `printto` handoff itself fails, Pywebdriver retries with Ghostscript's
+`mswinpr2` device. Invalid base64, temporary-file I/O errors, and other
+non-handoff exceptions are raised directly and never trigger a duplicate print.
+The Pywebdriver application must run in the signed-in
 desktop session, so its PDF association and printer drivers are available.
 The LocalSystem service supervises that process but never loads these drivers
 itself.
 No Foxit binary or other PDF viewer/printer is bundled: `printto` uses whatever
-PDF handler Windows has registered, and bundled Ghostscript covers computers
-where no usable handler exists.
+PDF handler Windows has registered, and the optional Ghostscript fallback covers
+computers where no usable handler or Ghostscript exists.
 
 Ghostscript lookup order:
 
@@ -32,11 +35,27 @@ Raw ZPL printing (`options.raw = true`) is unchanged and still uses
 
 ## Installer
 
-`setup.iss` bundles `redist\gs10081w32.exe` (GPL Ghostscript 10.08.1, 32-bit).
-During installation it checks the GPL Ghostscript registry entry and `PATH`.
-If no usable Ghostscript executable is found, the bundled installer is
-extracted temporarily and run silently (`/S`). It is removed after setup.
-Ghostscript is not installed when a usable copy already exists.
+### Optional Ghostscript fallback
+
+`windows\redist\gs10081w32.exe` is **not** in the source tree or installer.
+This removes 53 MB from the committed repository and the generated package.
+During installation setup checks, in order: `PYWEBDRIVER_GHOSTSCRIPT`,
+`ghostscript_path` in the existing `config.ini`, `PATH`, then both 32-bit and
+native 64-bit `HKLM\SOFTWARE\GPL Ghostscript` registry views. A usable existing
+copy is reused with no network access.
+
+If none is found, `service_mode\install_ghostscript.ps1` asks the bundled
+windowed executable `--download-ghostscript` to fetch the official Artifex
+GPL Ghostscript 10.08.1 32-bit installer from the URL recorded in
+`redist\README-GHOSTSCRIPT.txt`. The download is streamed over Python's
+OpenSSL/certifi TLS stack with a size cap and pinned SHA-256 because Windows
+PowerShell/.NET and Schannel failed TLS against GitHub during testing. The
+script then verifies the SHA-256 and Artifex Authenticode certificate
+thumbprint, runs the official installer silently (`/S`) in a hidden window,
+and deletes the downloaded installer in all cases. Failure is logged to
+`C:\ProgramData\Pywebdriver\ghostscript-install.log` and shown as a
+non-fatal warning: Pywebdriver remains usable through the system `printto`
+handler without Ghostscript.
 
 Pywebdriver is built with PyInstaller `console=False` (Windows GUI subsystem),
 so the application runs without a console window. PyInstaller supplies its own
@@ -117,7 +136,9 @@ aborts if no interactive user is signed in. It checks the return codes from
 certificate generation, old-task/service removal, `sc.exe config`, service
 failure recovery and startup, and aborts with the relevant log path on failure.
 After starting the service it waits for the scheduled task to be Running
-**and** verifies that `127.0.0.1:8099` is listening; a Task Scheduler process
+**and** verifies that the configured HTTPS listener is accepting connections.
+The host and port are read from `[flask]` in `config.ini`, with the repository
+and Windows default of `8099`; a custom port does not break installation. A Task Scheduler process
 stuck in a PyInstaller error dialog is therefore treated as a failed install.
 
 Certificate setup invokes `generate_user_certificate.ps1` hidden as the original
@@ -136,22 +157,27 @@ prevents a printer name from breaking out of the quoted `printto` argument.
 
 The `printto` PDF path now closes its temporary file before calling the
 handler, removes it immediately if `ShellExecute` fails, and schedules removal
-300 seconds after a successful handoff. Files use the dedicated
-`pywebdriver_*.pdf` prefix; the Ghostscript path still deletes its file in a
-`finally` block. Each PDF print also removes stale files with that prefix that
-are more than one hour old. This bounds retention of printed business
-documents left in the user's temporary directory.
+300 seconds after a successful handoff. Each print gets a unique
+`pywebdriver_*` temporary directory containing a sanitized title filename such
+as `Invoice.pdf`, so the document title is applied to both the `printto` and
+Ghostscript paths and cannot traverse paths or use reserved Windows names.
+The Ghostscript path deletes its file and directory in a `finally` block.
+Each PDF print also removes stale files/directories with that prefix that are
+more than one hour old. This bounds retention of printed business documents
+left in the user's temporary directory.
 
-The installer no longer bundles NSSM. The current generated artifact is
-`windows\Output\pywebdriver_win32_installer.exe` (85,948,685 bytes), SHA-256:
+The installer no longer bundles NSSM or Ghostscript. The current generated
+artifact is `windows\Output\pywebdriver_win32_installer.exe`
+(32,130,139 bytes), SHA-256:
 
 ```text
-2CF86E281112BB155F71DFE1736916ED6DF46284DE47E77AE81FEA1402EBE3A3
+33A4D233A5513776EA4819320DF8998023E94FA6B5AF754142592ECDCEC1AA58
 ```
 
 Recompiling changes this hash; record the new value with the release.
 
-See `redist\README-GHOSTSCRIPT.txt` for provenance and the SHA-256 checksum.
+See `redist\README-GHOSTSCRIPT.txt` for download provenance, SHA-256, signature
+identity, and optional-fallback behavior.
 Virtual ZPL Printer is only a local test endpoint and is not included in the
 installer.
 
@@ -198,3 +224,19 @@ py -3.6-32 -m PyInstaller --noconfirm --clean pywebdriver.spec
 
 The compiled installer is written to `windows\Output\pywebdriver_win32_installer.exe`.
 The generated `windows\dist` directory is not intended to be committed.
+
+## Regression tests
+
+Automated tests live in `tests\test_windows_fixes.py` and use the standard
+library `unittest` plus the build dependencies. They cover printer-name
+validation, strict base64 handling before temp creation, fallback restricted
+to handoff errors, sanitized job titles, `printto` and Ghostscript temp cleanup,
+stale cleanup, SSL path resolution, bounded rotation, and concurrent writes.
+
+```powershell
+$env:PYTHONPATH = 'C:\path\to\win32-build-deps'
+py -3.6-32 -m unittest discover -s tests -v
+```
+
+The Windows print-driver tests skip on non-Windows hosts; runtime helper tests
+run on every platform.

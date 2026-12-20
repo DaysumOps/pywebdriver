@@ -3,6 +3,7 @@
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl.html).
 
 import base64
+import binascii
 import glob
 import logging
 import os
@@ -22,6 +23,16 @@ _logger = logging.getLogger(__name__)
 TEMP_PDF_PREFIX = 'pywebdriver_'
 TEMP_PDF_CLEANUP_DELAY = 300
 TEMP_PDF_MAX_AGE = 3600
+INVALID_JOB_NAME_CHARS = '<>:"/\\|?*'
+RESERVED_JOB_NAMES = {
+    'CON', 'PRN', 'AUX', 'NUL',
+    'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+    'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+}
+
+
+class PdfShellExecuteError(OSError):
+    """The Windows printto handoff itself failed."""
 
 try:  # noqa: C901
     import win32api
@@ -33,11 +44,60 @@ else:
 
     class Win32printDriver(AbstractDriver):
         @staticmethod
-        def _remove_temp_file(path):
+        def _safe_job_name(title):
+            """Return a title usable as a Windows PDF file/job name."""
+            value = str(title or 'Pywebdriver').strip()
+            value = ''.join(
+                '_' if ord(char) < 32 or char in INVALID_JOB_NAME_CHARS
+                else char for char in value)
+            value = value.strip(' .')[:80].strip(' .')
+            if not value or value.upper() in RESERVED_JOB_NAMES:
+                value = 'Pywebdriver'
+            return value
+
+        @staticmethod
+        def _decode_base64(data):
+            """Decode one base64 payload before any temporary file is made."""
+            if isinstance(data, str):
+                try:
+                    raw = data.encode('ascii')
+                except UnicodeEncodeError as exc:
+                    raise ValueError('Invalid base64 print data') from exc
+            elif isinstance(data, (bytes, bytearray)):
+                raw = bytes(data)
+            else:
+                raise ValueError('Base64 print data must be text or bytes')
+            try:
+                return base64.b64decode(b''.join(raw.split()), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ValueError('Invalid base64 print data') from exc
+
+        @classmethod
+        def _remove_temp_file(cls, path):
             try:
                 os.unlink(path)
             except OSError:
                 pass
+            parent = os.path.dirname(path)
+            if (os.path.basename(parent).startswith(TEMP_PDF_PREFIX) and
+                    os.path.isdir(parent) and not os.path.islink(parent)):
+                try:
+                    os.rmdir(parent)
+                except OSError:
+                    pass
+
+        @classmethod
+        def _create_temp_pdf(cls, pdf_bytes, title):
+            """Create a uniquely located PDF named with the print job title."""
+            folder = tempfile.mkdtemp(prefix=TEMP_PDF_PREFIX)
+            path = os.path.join(folder, cls._safe_job_name(title) + '.pdf')
+            try:
+                with open(path, 'xb') as pdf_file:
+                    pdf_file.write(pdf_bytes)
+            except Exception:
+                cls._remove_temp_file(path)
+                raise
+            return path
 
         @classmethod
         def _cleanup_stale_temp_files(cls):
@@ -49,12 +109,16 @@ else:
             except OSError:
                 return
             for name in names:
-                if not (name.startswith(TEMP_PDF_PREFIX) and
-                        name.endswith('.pdf')):
+                if not name.startswith(TEMP_PDF_PREFIX):
                     continue
                 path = os.path.join(temp_dir, name)
                 try:
-                    if now - os.path.getmtime(path) >= TEMP_PDF_MAX_AGE:
+                    if now - os.path.getmtime(path) < TEMP_PDF_MAX_AGE:
+                        continue
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path)
+                    elif (name.endswith('.pdf') and
+                          os.path.isfile(path)):
                         os.unlink(path)
                 except OSError:
                     continue
@@ -154,12 +218,13 @@ else:
             return None
 
         def printRaw(self, printer, data, title):
+            raw_data = self._decode_base64(data)
             hPrinter = win32print.OpenPrinter(printer)
             try:
                 win32print.StartDocPrinter(hPrinter, 1, (title, None, "RAW"))
                 try:
                     win32print.StartPagePrinter(hPrinter)
-                    win32print.WritePrinter(hPrinter, base64.b64decode(data))
+                    win32print.WritePrinter(hPrinter, raw_data)
                     win32print.EndPagePrinter(hPrinter)
                 finally:
                     win32print.EndDocPrinter(hPrinter)
@@ -169,9 +234,14 @@ else:
 
         def printPdf(self, printer, data, title="Pywebdriver"):
             self._cleanup_stale_temp_files()
+            # Decode outside the fallback try: bad input or a temporary-file
+            # error must not be reported as a ShellExecute failure and must
+            # not cause a second print attempt.
+            pdf_bytes = self._decode_base64(data)
             try:
-                return self.printPdfWithShellExecute(printer, data, title)
-            except Exception as shell_error:
+                return self._print_pdf_with_shell_execute(
+                    printer, pdf_bytes, title)
+            except PdfShellExecuteError as shell_error:
                 ghostscript = self._get_ghostscript_path()
                 if not ghostscript:
                     raise
@@ -180,15 +250,18 @@ else:
                     "Ghostscript.",
                     shell_error,
                 )
-                return self.printPdfWithGhostscript(
-                    ghostscript, printer, data
-                )
+                return self._print_pdf_with_ghostscript(
+                    ghostscript, printer, pdf_bytes, title)
 
-        def printPdfWithGhostscript(self, ghostscript, printer, data):
+        def printPdfWithGhostscript(
+                self, ghostscript, printer, data, title="Pywebdriver"):
+            return self._print_pdf_with_ghostscript(
+                ghostscript, printer, self._decode_base64(data), title)
+
+        def _print_pdf_with_ghostscript(
+                self, ghostscript, printer, pdf_bytes, title="Pywebdriver"):
             """Print a PDF to a named Windows printer without a desktop shell."""
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as pdf_file:
-                pdf_file.write(base64.b64decode(data))
-                pdf_path = pdf_file.name
+            pdf_path = self._create_temp_pdf(pdf_bytes, title)
             command = [
                 ghostscript,
                 "-dBATCH",
@@ -209,10 +282,7 @@ else:
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             finally:
-                try:
-                    os.unlink(pdf_path)
-                except OSError:
-                    pass
+                self._remove_temp_file(pdf_path)
             if completed.returncode != 0:
                 details = (
                     completed.stderr or completed.stdout or b""
@@ -225,24 +295,31 @@ else:
             return 0
 
         def printPdfWithShellExecute(self, printer, data, title="Pywebdriver"):
+            return self._print_pdf_with_shell_execute(
+                printer, self._decode_base64(data), title)
+
+        def _print_pdf_with_shell_execute(
+                self, printer, pdf_bytes, title="Pywebdriver"):
             """Print to the named printer using the normal Windows printto verb."""
-            with tempfile.NamedTemporaryFile(
-                    prefix=TEMP_PDF_PREFIX, suffix=".pdf", delete=False) as f:
-                f.write(base64.b64decode(data))
-                path = f.name
+            path = self._create_temp_pdf(pdf_bytes, title)
             filename = os.path.basename(path)
             dirname = os.path.dirname(path)
             try:
-                result = win32api.ShellExecute(
-                    0,
-                    "printto",
-                    filename,
-                    '"{}"'.format(printer),
-                    dirname,
-                    0,
-                )
+                try:
+                    result = win32api.ShellExecute(
+                        0,
+                        "printto",
+                        filename,
+                        '"{}"'.format(printer),
+                        dirname,
+                        0,
+                    )
+                except Exception as exc:
+                    raise PdfShellExecuteError(
+                        "ShellExecute printto failed: {}".format(exc)
+                    ) from exc
                 if isinstance(result, int) and result <= 32:
-                    raise OSError(
+                    raise PdfShellExecuteError(
                         "ShellExecute printto failed with code {}".format(
                             result
                         )

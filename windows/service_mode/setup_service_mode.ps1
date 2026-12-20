@@ -99,7 +99,7 @@ $userId = (Get-CimInstance Win32_ComputerSystem).UserName
 if (-not $userId) {
     throw 'No interactive user is logged on. Sign in as the user who will print, then run the installer again.'
 }
-if ($userId -match '^(NT AUTHORITY|NT SERVICE)\\|SYSTEM$') {
+if ($userId -match '^(NT AUTHORITY|NT SERVICE)\\SYSTEM$') {
     throw 'The scheduled task must belong to an interactive user, not a system account.'
 }
 $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $AppDir
@@ -149,12 +149,46 @@ if (-not $task -or $task.State -ne 'Running') {
 # A Task Scheduler state of Running only means a process exists; PyInstaller
 # error dialogs also keep a process alive. Verify that the HTTPS listener is
 # actually bound before reporting success.
+$healthHost = '127.0.0.1'
+$healthPort = 8099
+$configPath = Join-Path $AppDir 'config\config.ini'
+if (Test-Path -LiteralPath $configPath) {
+    $section = ''
+    foreach ($line in Get-Content -LiteralPath $configPath) {
+        $clean = $line.Trim()
+        if ($clean -match '^\[([^\]]+)\]$') {
+            $section = $matches[1].Trim().ToLowerInvariant()
+            continue
+        }
+        if ($section -ne 'flask' -or $clean -match '^[;#]') {
+            continue
+        }
+        if ($clean -match '^([^=]+)=(.*)$') {
+            $key = $matches[1].Trim().ToLowerInvariant()
+            $value = $matches[2].Trim()
+            if ($key -eq 'port') {
+                $parsedPort = 0
+                if (-not [int]::TryParse($value, [ref]$parsedPort) -or
+                    $parsedPort -lt 1 -or $parsedPort -gt 65535) {
+                    throw "Invalid [flask] port '$value' in $configPath."
+                }
+                $healthPort = $parsedPort
+            } elseif ($key -eq 'host' -and $value) {
+                if ($value -in @('0.0.0.0', '::', 'localhost')) {
+                    $healthHost = '127.0.0.1'
+                } else {
+                    $healthHost = $value
+                }
+            }
+        }
+    }
+}
 $healthy = $false
 $healthDeadline = (Get-Date).AddSeconds(25)
 do {
     $client = New-Object System.Net.Sockets.TcpClient
     try {
-        $async = $client.BeginConnect('127.0.0.1', 8099, $null, $null)
+        $async = $client.BeginConnect($healthHost, $healthPort, $null, $null)
         if ($async.AsyncWaitHandle.WaitOne(1000, $false) -and $client.Connected) {
             $healthy = $true
         }
@@ -167,6 +201,6 @@ do {
     }
 } while ((Get-Date) -lt $healthDeadline)
 if (-not $healthy) {
-    throw 'The service and task are running, but Pywebdriver did not bind its HTTPS listener on 127.0.0.1:8099. Check pywebdriver.err.log and pywebdriver-startup-error.log in the users LocalAppData Pywebdriver folder.'
+    throw "The service and task are running, but Pywebdriver did not bind its HTTPS listener on ${healthHost}:${healthPort}. Check pywebdriver.err.log and pywebdriver-startup-error.log in the users LocalAppData Pywebdriver folder."
 }
 exit 0

@@ -39,6 +39,7 @@ a = Analysis(
         "pythoncom",
         "pywintypes",
         "pywebdriver_service",
+        "pywebdriver_runtime",
         "usb",
         "requests",
         "pkg_resources.py2_warn",

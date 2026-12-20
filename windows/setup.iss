@@ -5,7 +5,6 @@
 #define MyAppVersion "3.0.23"
 #define MyAppPublisher "Akretion"
 #define MyAppURL "https://github.com/pywebdriver/pywebdriver"
-#define GhostscriptInstaller "redist\gs10081w32.exe"
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
@@ -35,7 +34,6 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 [Files]
 Source: "dist\pywebdriver\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion overwritereadonly ;
 Source: "service_mode\*"; DestDir: "{app}\service_mode"; Flags: ignoreversion recursesubdirs;
-Source: "{#GhostscriptInstaller}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsGhostscript
 
 [InstallDelete]
 Type: files; Name: "{app}\localhost+2.pem"
@@ -48,27 +46,30 @@ Type: files; Name: "{app}\pywebdriver-startup-error.log"
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslcert"; String: "localhost+2.pem"
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslkey"; String: "localhost+2-key.pem"
 
-[Run]
-Filename: "{tmp}\gs10081w32.exe"; Parameters: "/S"; StatusMsg: "Installing bundled Ghostscript 10.08.1 (32-bit)..."; Flags: waituntilterminated runhidden; Check: NeedsGhostscript
-
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\service_mode\uninstall_service_mode.ps1"" -AppDir ""{app}"""; RunOnceId: "RemovePywebdriverService"; Flags: runhidden waituntilterminated;
 
 [Code]
-function IsGhostscriptAvailable(): Boolean;
+function IsExistingGhostscript(const Candidate: String): Boolean;
+var
+  CleanPath: String;
+begin
+  CleanPath := RemoveQuotes(Trim(Candidate));
+  Result := (CleanPath <> '') and FileExists(CleanPath);
+end;
+
+function RegistryHasGhostscript(const RootKey: Integer): Boolean;
 var
   VersionNames: TArrayOfString;
   I: Integer;
   GsDll: String;
-  PathEnv, Dir: String;
-  SemicolonPos: Integer;
 begin
   Result := False;
-  if RegGetSubkeyNames(HKLM, 'SOFTWARE\GPL Ghostscript', VersionNames) then
+  if RegGetSubkeyNames(RootKey, 'SOFTWARE\GPL Ghostscript', VersionNames) then
   begin
     for I := 0 to GetArrayLength(VersionNames) - 1 do
     begin
-      if RegQueryStringValue(HKLM, 'SOFTWARE\GPL Ghostscript\' + VersionNames[I], 'GS_DLL', GsDll) then
+      if RegQueryStringValue(RootKey, 'SOFTWARE\GPL Ghostscript\' + VersionNames[I], 'GS_DLL', GsDll) then
       begin
         if FileExists(ExtractFilePath(GsDll) + 'gswin32c.exe') or
            FileExists(ExtractFilePath(GsDll) + 'gswin64c.exe') then
@@ -78,6 +79,27 @@ begin
         end;
       end;
     end;
+  end;
+end;
+
+function IsGhostscriptAvailable(): Boolean;
+var
+  PathEnv, Dir: String;
+  SemicolonPos: Integer;
+begin
+  Result := False;
+  { Match the runtime lookup: environment override, config.ini override,
+    PATH, then both 32-bit and native 64-bit Ghostscript registry entries. }
+  if IsExistingGhostscript(GetEnv('PYWEBDRIVER_GHOSTSCRIPT')) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if IsExistingGhostscript(GetIniString('win32print_driver', 'ghostscript_path', '',
+      ExpandConstant('{app}\config\config.ini'))) then
+  begin
+    Result := True;
+    Exit;
   end;
   PathEnv := GetEnv('PATH');
   while PathEnv <> '' do
@@ -103,6 +125,11 @@ begin
       Exit;
     end;
   end;
+  if RegistryHasGhostscript(HKLM32) or RegistryHasGhostscript(HKLM64) then
+  begin
+    Result := True;
+    Exit;
+  end;
 end;
 
 function NeedsGhostscript(): Boolean;
@@ -125,6 +152,15 @@ begin
     begin
       MsgBox('Pywebdriver could not create its per-user TLS certificate (exit code ' + IntToStr(ErrorCode) + '). Check ' + ExpandConstant('{localappdata}') + '\Pywebdriver\certificate-setup-error.log.', mbError, MB_OK);
       Abort;
+    end;
+    if NeedsGhostscript then
+    begin
+      if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\install_ghostscript.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
+      begin
+        { Ghostscript is an optional fallback. Do not roll back a working
+          Pywebdriver installation because its download was unavailable. }
+        MsgBox('Pywebdriver is installed, but the optional Ghostscript PDF fallback could not be downloaded and installed. Printing will use the system PDF handler. See C:\ProgramData\Pywebdriver\ghostscript-install.log.', mbInformation, MB_OK);
+      end;
     end;
     if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\setup_service_mode.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
     begin
