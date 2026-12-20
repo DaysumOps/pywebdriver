@@ -20,8 +20,8 @@
 #
 #############################################################################
 {
-    'name': 'Pywebdriver Icon',
-    'version': '16.0.0.0.2',
+    'name': 'Pywebdriver Config Icon',
+    'version': '16.0.0.0.3',
     'category': 'Tools',
     'description': """Pywebdriver Icon""",
     'author': 'Daysum',
@@ -31,7 +31,7 @@
     'depends': ['daysum_iot'],
     'data': [],
     'license': 'LGPL-3',
-    'installable': False,
-    'auto_install': False,
+    'installable': True,
+    'auto_install': True,
     'application': False,
 }
