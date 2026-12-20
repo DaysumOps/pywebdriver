@@ -1,12 +1,91 @@
 #!/usr/bin/env python
 
-from pywebdriver import app, flask_args
+import os
+import sys
+import tempfile
+import traceback
+
+
+def _is_supervisor():
+    return '--supervisor' in sys.argv[1:]
+
+
+def _redirect_streams():
+    """Give the windowed executable real streams instead of NullWriter."""
+    if not getattr(sys, 'frozen', False):
+        return
+    install_dir = os.path.dirname(sys.executable)
+    local_dir = os.path.join(
+        os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), 'Pywebdriver')
+    directories = [install_dir, local_dir]
+
+    def open_log(name):
+        for directory in directories:
+            try:
+                if not os.path.isdir(directory):
+                    os.makedirs(directory)
+                return open(
+                    os.path.join(directory, name), 'a', buffering=1,
+                    encoding='utf-8', errors='replace')
+            except OSError:
+                continue
+        return open(os.devnull, 'a', encoding='utf-8')
+
+    # PyInstaller's windowed bootloader uses its own NullWriter when there is
+    # no console. Flask/Click expect a real stream with attributes like
+    # ``closed`` and ``fileno``, so replace both streams unconditionally.
+    sys.stdout = open_log('pywebdriver.out.log')
+    sys.stderr = open_log('pywebdriver.err.log')
+
+
+def _log_startup_error(filename):
+    """Persist a traceback even when the windowed app has no streams."""
+    details = traceback.format_exc()
+    details += '\nexecutable={!r}\ncwd={!r}\nargv={!r}\n\n'.format(
+        sys.executable, os.getcwd(), sys.argv)
+    directories = [
+        os.path.join(os.environ.get('ProgramData', r'C:\ProgramData'),
+                     'Pywebdriver'),
+        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Pywebdriver'),
+        tempfile.gettempdir(),
+    ]
+    for directory in directories:
+        if not directory:
+            continue
+        try:
+            if not os.path.isdir(directory):
+                os.makedirs(directory)
+            with open(os.path.join(directory, filename), 'a',
+                      encoding='utf-8') as log:
+                log.write(details)
+        except Exception:
+            continue
 
 
 def main():
+    if getattr(sys, 'frozen', False):
+        # Task Scheduler may start the process with a different working
+        # directory. config.ini and the TLS certificate names are relative to
+        # the installation folder.
+        os.chdir(os.path.dirname(sys.executable))
+    if _is_supervisor():
+        try:
+            from pywebdriver_service import main as supervisor_main
+            supervisor_main()
+        except BaseException:
+            _log_startup_error('supervisor-startup-error.log')
+            raise
+        return
+
+    _redirect_streams()
+    from pywebdriver import app, flask_args
     app.run(**flask_args)
 
 
 # Run application
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException:
+        _log_startup_error('pywebdriver-startup-error.log')
+        raise

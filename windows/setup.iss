@@ -2,9 +2,10 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "Pywebdriver"
-#define MyAppVersion "3.0.21"
+#define MyAppVersion "3.0.23"
 #define MyAppPublisher "Akretion"
 #define MyAppURL "https://github.com/pywebdriver/pywebdriver"
+#define GhostscriptInstaller "redist\gs10081w32.exe"
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
@@ -22,7 +23,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 ; Uncomment the following line to run in non administrative install mode (install for current user only.)
 ;PrivilegesRequired=lowest
-OutputBaseFilename=pywebdriver_win64_installer
+OutputBaseFilename=pywebdriver_win32_installer
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -36,29 +37,102 @@ Name: "{app}"; Permissions: users-modify;
 
 [Files]
 Source: "dist\pywebdriver\*"; DestDir: "{app}"; Permissions: users-modify; Flags: recursesubdirs ignoreversion overwritereadonly ;
+Source: "service_mode\*"; DestDir: "{app}\service_mode"; Flags: ignoreversion recursesubdirs;
+Source: "{#GhostscriptInstaller}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsGhostscript
 
 [INI]
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslcert"; String: "localhost+2.pem"
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslkey"; String: "localhost+2-key.pem"
 
+[Run]
+Filename: "{tmp}\gs10081w32.exe"; Parameters: "/S"; StatusMsg: "Installing bundled Ghostscript 10.08.1 (32-bit)..."; Flags: waituntilterminated runhidden; Check: NeedsGhostscript
+
 [UninstallRun]
-Filename: {app}\uninstall.bat; Flags: runhidden shellexec waituntilterminated runascurrentuser;
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\service_mode\uninstall_service_mode.ps1"" -AppDir ""{app}"""; RunOnceId: "RemovePywebdriverService"; Flags: runhidden waituntilterminated;
 
 [Code]
+function IsGhostscriptAvailable(): Boolean;
+var
+  VersionNames: TArrayOfString;
+  I: Integer;
+  GsDll: String;
+  PathEnv, Dir: String;
+  SemicolonPos: Integer;
+begin
+  Result := False;
+  if RegGetSubkeyNames(HKLM, 'SOFTWARE\GPL Ghostscript', VersionNames) then
+  begin
+    for I := 0 to GetArrayLength(VersionNames) - 1 do
+    begin
+      if RegQueryStringValue(HKLM, 'SOFTWARE\GPL Ghostscript\' + VersionNames[I], 'GS_DLL', GsDll) then
+      begin
+        if FileExists(ExtractFilePath(GsDll) + 'gswin32c.exe') or
+           FileExists(ExtractFilePath(GsDll) + 'gswin64c.exe') then
+        begin
+          Result := True;
+          Exit;
+        end;
+      end;
+    end;
+  end;
+  PathEnv := GetEnv('PATH');
+  while PathEnv <> '' do
+  begin
+    SemicolonPos := Pos(';', PathEnv);
+    if SemicolonPos > 0 then
+    begin
+      Dir := Copy(PathEnv, 1, SemicolonPos - 1);
+      Delete(PathEnv, 1, SemicolonPos);
+    end
+    else
+    begin
+      Dir := PathEnv;
+      PathEnv := '';
+    end;
+    Dir := RemoveQuotes(Trim(Dir));
+    if (Dir <> '') and (Copy(Dir, Length(Dir), 1) <> '\') then
+      Dir := Dir + '\';
+    if (Dir <> '') and
+       (FileExists(Dir + 'gswin32c.exe') or FileExists(Dir + 'gswin64c.exe')) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function NeedsGhostscript(): Boolean;
+begin
+  Result := not IsGhostscriptAvailable();
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
+  AppDir: String;
 begin
   if CurStep = ssPostInstall then
   begin
-    ShellExecAsOriginalUser('', ExpandConstant('{app}\generate_certificate.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
-    ShellExec('', ExpandConstant('{app}\install.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    AppDir := ExpandConstant('{app}');
+    { Run mkcert directly for the original user. Launching the .bat helper
+      briefly opens a cmd.exe window even with SW_HIDE. }
+    ShellExecAsOriginalUser('', ExpandConstant('{app}\mkcert.exe'), '-install', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    ShellExecAsOriginalUser('', ExpandConstant('{app}\mkcert.exe'), 'localhost 127.0.0.1 ::1', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\setup_service_mode.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
+    begin
+      MsgBox('Pywebdriver was installed but its supervisor service could not be configured (exit code ' + IntToStr(ErrorCode) + '). Check C:\ProgramData\Pywebdriver\service-setup-error.log and supervisor.log.', mbError, MB_OK);
+    end;
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: integer;
+  CleanupScript: String;
 begin
-  Exec(ExpandConstant('{app}\uninstall.bat'), '', '', SW_SHOW, ewWaitUntilTerminated, ResultCode);
+  CleanupScript := ExpandConstant('{app}\service_mode\uninstall_service_mode.ps1');
+  if FileExists(CleanupScript) then
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + CleanupScript + '" -AppDir "' + ExpandConstant('{app}') + '"', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  else if FileExists(ExpandConstant('{app}\uninstall.bat')) then
+    Exec(ExpandConstant('{app}\uninstall.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;

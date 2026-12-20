@@ -9,6 +9,36 @@ providing light WebServices based on Python-Flask libraries. The software can be
 installed on a computer or a Raspberry-like device. It is compatible with Linux and
 Windows distributions.
 
+## Windows 32-bit windowed build with supervisor service
+
+This branch includes Windows printing fixes and a 32-bit installer. See
+[`windows/README-WIN32-BUILD.md`](windows/README-WIN32-BUILD.md) for the full
+build and deployment notes. Key points:
+
+- PDF jobs use Windows' normal `printto` verb with the selected printer name.
+  If that action fails, bundled Ghostscript (`mswinpr2`) is used as a fallback.
+  No Foxit or other PDF viewer/printer is bundled; a PDF association already
+  installed on the user's Windows account is used when available.
+- Raw ZPL (`options.raw = true`) continues to use the normal Windows RAW print
+  path (`OpenPrinter` / `StartDocPrinter` / `WritePrinter`).
+- The installer is x86 (32-bit), bundles the official 32-bit GPL Ghostscript
+  10.08.1 installer, and installs it only when no usable Ghostscript is found.
+- PyInstaller builds `pywebdriver.exe` as a windowed application
+  (`console=False`), so no console window is shown.
+- Windows service `Pywebdriver` is a lightweight supervisor only. It starts,
+  stops and monitors the per-user `Pywebdriver Desktop` scheduled task; Flask
+  and the printer/serial drivers run in the user's interactive session, not in
+  the service.
+- Stopping the service stops the application. Restarting the service restarts
+  the scheduled task and application. If the application stops unexpectedly,
+  the supervisor starts the task again.
+- The installer stops and removes an existing Pywebdriver service, including
+  the legacy NSSM-hosted Flask service, before registering the supervisor.
+  Uninstalling stops and removes the service and desktop task.
+- User-session virtual printer drivers such as Universal Document Converter
+  require desktop mode. VFDPrinter/VFDBox is external software and requires an
+  active linked VFD device; it is not bundled by this installer.
+
 ## Table of Content
 
 - [Features](#features)
