@@ -9,6 +9,7 @@ import logging.config
 import os
 from configparser import ConfigParser
 from locale import getdefaultlocale
+from pywebdriver_runtime import resolve_ssl_file
 
 # Librairies Imports
 from flask import Flask
@@ -29,6 +30,7 @@ for config_file in CONFIG_PATHS:
         break
 else:
     assert "Could not find config file (looking at {}).".format(CONFIG_PATHS)
+
 
 config = ConfigParser()
 config.read(config_file)
@@ -80,14 +82,14 @@ flask_args = dict(
     threaded=True,
 )
 if config.has_option("flask", "sslcert"):
-    sslcert = config.get("flask", "sslcert")
+    sslcert = resolve_ssl_file(config.get("flask", "sslcert"))
     if sslcert:
         import sys
 
         if not config.has_option("flask", "sslkey"):
             print("If you want SSL, you must also provide the sslkey")
             sys.exit(-1)
-        sslkey = config.get("flask", "sslkey")
+        sslkey = resolve_ssl_file(config.get("flask", "sslkey"))
         if not os.path.exists(sslcert):
             print("SSL cert not found at", sslcert)
             sys.exit(-1)

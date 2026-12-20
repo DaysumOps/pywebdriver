@@ -2,7 +2,7 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "Pywebdriver"
-#define MyAppVersion "3.0.21"
+#define MyAppVersion "3.0.23"
 #define MyAppPublisher "Akretion"
 #define MyAppURL "https://github.com/pywebdriver/pywebdriver"
 
@@ -22,7 +22,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 ; Uncomment the following line to run in non administrative install mode (install for current user only.)
 ;PrivilegesRequired=lowest
-OutputBaseFilename=pywebdriver_win64_installer
+OutputBaseFilename=pywebdriver_win32_installer
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
@@ -31,34 +31,167 @@ WizardStyle=modern
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
-[Dirs]
-Name: "{app}"; Permissions: users-modify;
-
 [Files]
-Source: "dist\pywebdriver\*"; DestDir: "{app}"; Permissions: users-modify; Flags: recursesubdirs ignoreversion overwritereadonly ;
+Source: "dist\pywebdriver\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion overwritereadonly ;
+Source: "service_mode\*"; DestDir: "{app}\service_mode"; Flags: ignoreversion recursesubdirs;
+
+[InstallDelete]
+Type: files; Name: "{app}\localhost+2.pem"
+Type: files; Name: "{app}\localhost+2-key.pem"
+Type: files; Name: "{app}\pywebdriver.out.log"
+Type: files; Name: "{app}\pywebdriver.err.log"
+Type: files; Name: "{app}\pywebdriver-startup-error.log"
 
 [INI]
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslcert"; String: "localhost+2.pem"
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslkey"; String: "localhost+2-key.pem"
 
 [UninstallRun]
-Filename: {app}\uninstall.bat; Flags: runhidden shellexec waituntilterminated runascurrentuser;
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\service_mode\uninstall_service_mode.ps1"" -AppDir ""{app}"""; RunOnceId: "RemovePywebdriverService"; Flags: runhidden waituntilterminated;
 
 [Code]
+function IsExistingGhostscript(const Candidate: String): Boolean;
+var
+  CleanPath: String;
+begin
+  CleanPath := RemoveQuotes(Trim(Candidate));
+  Result := (CleanPath <> '') and FileExists(CleanPath);
+end;
+
+function RegistryHasGhostscript(const RootKey: Integer): Boolean;
+var
+  VersionNames: TArrayOfString;
+  I: Integer;
+  GsDll: String;
+begin
+  Result := False;
+  if RegGetSubkeyNames(RootKey, 'SOFTWARE\GPL Ghostscript', VersionNames) then
+  begin
+    for I := 0 to GetArrayLength(VersionNames) - 1 do
+    begin
+      if RegQueryStringValue(RootKey, 'SOFTWARE\GPL Ghostscript\' + VersionNames[I], 'GS_DLL', GsDll) then
+      begin
+        if FileExists(ExtractFilePath(GsDll) + 'gswin32c.exe') or
+           FileExists(ExtractFilePath(GsDll) + 'gswin64c.exe') then
+        begin
+          Result := True;
+          Exit;
+        end;
+      end;
+    end;
+  end;
+end;
+
+function IsGhostscriptAvailable(): Boolean;
+var
+  PathEnv, Dir: String;
+  SemicolonPos: Integer;
+begin
+  Result := False;
+  { Match the runtime lookup: environment override, config.ini override,
+    PATH, then both 32-bit and native 64-bit Ghostscript registry entries. }
+  if IsExistingGhostscript(GetEnv('PYWEBDRIVER_GHOSTSCRIPT')) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if IsExistingGhostscript(GetIniString('win32print_driver', 'ghostscript_path', '',
+      ExpandConstant('{app}\config\config.ini'))) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  PathEnv := GetEnv('PATH');
+  while PathEnv <> '' do
+  begin
+    SemicolonPos := Pos(';', PathEnv);
+    if SemicolonPos > 0 then
+    begin
+      Dir := Copy(PathEnv, 1, SemicolonPos - 1);
+      Delete(PathEnv, 1, SemicolonPos);
+    end
+    else
+    begin
+      Dir := PathEnv;
+      PathEnv := '';
+    end;
+    Dir := RemoveQuotes(Trim(Dir));
+    if (Dir <> '') and (Copy(Dir, Length(Dir), 1) <> '\') then
+      Dir := Dir + '\';
+    if (Dir <> '') and
+       (FileExists(Dir + 'gswin32c.exe') or FileExists(Dir + 'gswin64c.exe')) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  if RegistryHasGhostscript(HKLM32) or RegistryHasGhostscript(HKLM64) then
+  begin
+    Result := True;
+    Exit;
+  end;
+end;
+
+function NeedsGhostscript(): Boolean;
+begin
+  Result := not IsGhostscriptAvailable();
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ErrorCode: Integer;
+  AppDir: String;
 begin
   if CurStep = ssPostInstall then
   begin
-    ShellExecAsOriginalUser('', ExpandConstant('{app}\generate_certificate.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
-    ShellExec('', ExpandConstant('{app}\install.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    AppDir := ExpandConstant('{app}');
+    { Generate the certificate in the original user's LocalAppData, not in
+      the read-only installation directory. Launching the .bat helper briefly
+      opens a cmd.exe window even with SW_HIDE. }
+    if not ShellExecAsOriginalUser('', 'powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\generate_user_certificate.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
+    begin
+      MsgBox('Pywebdriver could not create its per-user TLS certificate (exit code ' + IntToStr(ErrorCode) + '). Check ' + ExpandConstant('{localappdata}') + '\Pywebdriver\certificate-setup-error.log.', mbError, MB_OK);
+      Abort;
+    end;
+    if NeedsGhostscript then
+    begin
+      if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\install_ghostscript.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
+      begin
+        { Ghostscript is an optional fallback. Do not roll back a working
+          Pywebdriver installation because its download was unavailable. }
+        MsgBox('Pywebdriver is installed, but the optional Ghostscript PDF fallback could not be downloaded and installed. Printing will use the system PDF handler. See C:\ProgramData\Pywebdriver\ghostscript-install.log.', mbInformation, MB_OK);
+      end;
+    end;
+    if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\setup_service_mode.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
+    begin
+      MsgBox('Pywebdriver was installed but its supervisor service could not be configured (exit code ' + IntToStr(ErrorCode) + '). Check C:\ProgramData\Pywebdriver\service-setup-error.log and supervisor.log.', mbError, MB_OK);
+      Abort;
+    end;
   end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: integer;
+  CleanupScript: String;
 begin
-  Exec(ExpandConstant('{app}\uninstall.bat'), '', '', SW_SHOW, ewWaitUntilTerminated, ResultCode);
+  CleanupScript := ExpandConstant('{app}\service_mode\uninstall_service_mode.ps1');
+  if FileExists(CleanupScript) then
+  begin
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + CleanupScript + '" -AppDir "' + ExpandConstant('{app}') + '"', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode <> 0 then
+    begin
+      Result := 'The existing Pywebdriver service could not be stopped and removed. See C:\ProgramData\Pywebdriver\service-uninstall-error.log.';
+      Exit;
+    end;
+  end
+  else if FileExists(ExpandConstant('{app}\uninstall.bat')) then
+  begin
+    Exec(ExpandConstant('{app}\uninstall.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode <> 0 then
+    begin
+      Result := 'The existing Pywebdriver installation could not be cleaned up.';
+      Exit;
+    end;
+  end;
 end;

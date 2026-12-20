@@ -9,6 +9,55 @@ providing light WebServices based on Python-Flask libraries. The software can be
 installed on a computer or a Raspberry-like device. It is compatible with Linux and
 Windows distributions.
 
+## Windows 32-bit windowed build with supervisor service
+
+This branch includes Windows printing fixes and a 32-bit installer. See
+[`windows/README-WIN32-BUILD.md`](windows/README-WIN32-BUILD.md) for the full
+build and deployment notes. Key points:
+
+- PDF jobs use Windows' normal `printto` verb with the selected printer name.
+  If the handoff itself fails, optional Ghostscript (`mswinpr2`) is used as a
+  fallback. Invalid input or local file errors do not trigger a second print.
+  No Foxit or other PDF viewer/printer is bundled; a PDF association already
+  installed on the user's Windows account is used when available.
+- Raw ZPL (`options.raw = true`) continues to use the normal Windows RAW print
+  path (`OpenPrinter` / `StartDocPrinter` / `WritePrinter`).
+- The x86 (32-bit) installer no longer embeds Ghostscript. When no existing
+  Ghostscript is detected, it downloads the official 32-bit 10.08.1 installer
+  from Artifex, verifies its pinned SHA-256 and Authenticode identity, installs
+  it silently, and deletes the download. Failure is a non-fatal warning and
+  the normal Windows print handler remains available.
+- PyInstaller builds `pywebdriver.exe` as a windowed application
+  (`console=False`), so no console window is shown.
+- Windows service `Pywebdriver` is a lightweight supervisor only. It starts,
+  stops and monitors the per-user `Pywebdriver Desktop` scheduled task; Flask
+  and the printer/serial drivers run in the user's interactive session, not in
+  the service.
+- Stopping the service stops the application. Restarting the service restarts
+  the scheduled task and application. If the application stops unexpectedly,
+  the supervisor starts the task again.
+- The installer stops and removes an existing Pywebdriver service, including
+  the legacy NSSM-hosted Flask service, before registering the supervisor.
+  Uninstalling stops and removes the service and desktop task.
+- The install directory is read-only to standard users; only Administrators
+  and SYSTEM can modify executables loaded by the LocalSystem supervisor.
+  Per-user TLS certificates, keys and rotating logs live under the signed-in
+  user's `%LOCALAPPDATA%\Pywebdriver`.
+- The supervisor stops the scheduled task through Task Scheduler, with a
+  restricted process-termination fallback. The installer verifies the HTTPS
+  port is listening and aborts on certificate, cleanup, or service errors.
+- Requested printer names are validated against installed Windows printers.
+  Sanitized document titles are used for the generated PDF filename.
+  Temporary PDF files/directories are removed after `printto` hands them off,
+  on failure, and after crashes, rather than accumulating in the user's
+  temporary directory.
+- `VERSION`, Inno setup, and the Windows build notes all use version 3.0.23;
+  documented defaults and `config.ini` templates use port 8099. The installer
+  health check reads the configured host/port instead of hardcoding them.
+- User-session virtual printer drivers such as Universal Document Converter
+  require desktop mode. VFDPrinter/VFDBox is external software and requires an
+  active linked VFD device; it is not bundled by this installer.
+
 ## Table of Content
 
 - [Features](#features)
@@ -174,7 +223,7 @@ sslkey=c:/pywebdriver/localhost+2-key.pem
   display, file is just named `install`)
 - It will create a Windows service : at Windows start, pywebdriver will be launched
 - Open your browser et go to the host and port you choose. By default
-  https://localhost:8069
+  https://localhost:8099
 - Try to print and succeed !
 
 ### If you change some config
@@ -211,7 +260,7 @@ full path.
 ## <a name="browser-settings"></a>Browser settings
 
 You need to confirmed security exception on your browers for the following paths
-https://localhost:8069, click on 'Advanced' and 'confirm security exception'. See
+https://localhost:8099, click on 'Advanced' and 'confirm security exception'. See
 <a href="https://support.mozilla.org/en-US/kb/what-does-your-connection-is-not-secure-mean">here</a>
 
 ## <a name="browser-settings"></a>Base configuration
@@ -282,7 +331,7 @@ sudo pip install -r requirements.txt
    python pywebdriver.py
 ```
 
-- Call the url : http://localhost:8069 (by default, but depending of your config.ini
+- Call the url : http://localhost:8099 (by default, but depending of your config.ini
   file) in a browser to see devices state;
 
 If you want to inspect the log file, you can specify the following snippet in

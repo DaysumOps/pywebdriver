@@ -12,6 +12,7 @@ setup(
     license="AGPLv3+",
     long_description=open("README.md", "r", encoding="utf8").read(),
     packages=find_packages(),
+    py_modules=["pywebdriver_runtime"],
     scripts=["pywebdriverd"],
     include_package_data=True,
     zip_safe=False,
