@@ -33,7 +33,7 @@ jobs:
         uses: peter-evans/repository-dispatch@v2
         with:
           token: ${{ secrets.MONOREPO_SYNC_TOKEN }}
-          repository: daysum/daysum-odoo-apps
+          repository: DaysumOps/daysum-odoo-apps
           event-type: addon-updated
           client-payload: |
             {

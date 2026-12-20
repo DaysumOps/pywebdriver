@@ -21,7 +21,7 @@
 #############################################################################
 {
     'name': 'Pywebdriver Icon',
-    'version': '16.0.0.0.1',
+    'version': '16.0.0.0.2',
     'category': 'Tools',
     'description': """Pywebdriver Icon""",
     'author': 'Daysum',
