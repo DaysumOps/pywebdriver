@@ -9,6 +9,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 
 from flask import jsonify, make_response, request
 
@@ -17,6 +19,9 @@ from pywebdriver import app, config, drivers
 from .base_driver import AbstractDriver
 
 _logger = logging.getLogger(__name__)
+TEMP_PDF_PREFIX = 'pywebdriver_'
+TEMP_PDF_CLEANUP_DELAY = 300
+TEMP_PDF_MAX_AGE = 3600
 
 try:  # noqa: C901
     import win32api
@@ -27,6 +32,67 @@ except ImportError:
 else:
 
     class Win32printDriver(AbstractDriver):
+        @staticmethod
+        def _remove_temp_file(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+        @classmethod
+        def _cleanup_stale_temp_files(cls):
+            """Remove old PDFs left by an earlier crashed or terminated app."""
+            temp_dir = tempfile.gettempdir()
+            now = time.time()
+            try:
+                names = os.listdir(temp_dir)
+            except OSError:
+                return
+            for name in names:
+                if not (name.startswith(TEMP_PDF_PREFIX) and
+                        name.endswith('.pdf')):
+                    continue
+                path = os.path.join(temp_dir, name)
+                try:
+                    if now - os.path.getmtime(path) >= TEMP_PDF_MAX_AGE:
+                        os.unlink(path)
+                except OSError:
+                    continue
+
+        @staticmethod
+        def _schedule_temp_file_cleanup(path):
+            timer = threading.Timer(
+                TEMP_PDF_CLEANUP_DELAY,
+                Win32printDriver._remove_temp_file,
+                (path,),
+            )
+            timer.daemon = True
+            timer.start()
+
+        @staticmethod
+        def _resolve_printer_name(printer):
+            """Return the canonical name of an installed, accessible printer."""
+            if not isinstance(printer, str) or not printer.strip():
+                raise ValueError('A printer name is required')
+            if any(ord(char) < 32 or char == '"' for char in printer):
+                raise ValueError('Invalid character in printer name')
+            handle = None
+            try:
+                handle = win32print.OpenPrinter(printer)
+                info = win32print.GetPrinter(handle, 2)
+                canonical = info.get('pPrinterName') or printer
+                if canonical.casefold() != printer.casefold():
+                    raise ValueError('Unknown printer: {!r}'.format(printer))
+                return canonical
+            except ValueError:
+                raise
+            except Exception:
+                raise ValueError('Unknown or inaccessible printer: {!r}'.format(
+                    printer))
+            finally:
+                if handle is not None:
+                    win32print.ClosePrinter(handle)
+
         def get_vendor_product(self):
             return "windows-icon"
 
@@ -43,6 +109,7 @@ else:
             return state
 
         def printData(self, printer, data, title="Pywebdriver", options=None):
+            printer = self._resolve_printer_name(printer)
             if options and options.get("raw"):
                 copies = options.get("copies") or 1
                 i = 0
@@ -101,6 +168,7 @@ else:
             return 0
 
         def printPdf(self, printer, data, title="Pywebdriver"):
+            self._cleanup_stale_temp_files()
             try:
                 return self.printPdfWithShellExecute(printer, data, title)
             except Exception as shell_error:
@@ -158,11 +226,13 @@ else:
 
         def printPdfWithShellExecute(self, printer, data, title="Pywebdriver"):
             """Print to the named printer using the normal Windows printto verb."""
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as f:
+            with tempfile.NamedTemporaryFile(
+                    prefix=TEMP_PDF_PREFIX, suffix=".pdf", delete=False) as f:
                 f.write(base64.b64decode(data))
-                f.flush()
-                filename = os.path.basename(f.name)
-                dirname = os.path.dirname(f.name)
+                path = f.name
+            filename = os.path.basename(path)
+            dirname = os.path.dirname(path)
+            try:
                 result = win32api.ShellExecute(
                     0,
                     "printto",
@@ -177,6 +247,12 @@ else:
                             result
                         )
                     )
+            except Exception:
+                self._remove_temp_file(path)
+                raise
+            # The print handler opens the file asynchronously. Keep it long
+            # enough for the spooler to consume it, then remove the report.
+            self._schedule_temp_file_cleanup(path)
             return 0
 
     drivers["win32print"] = Win32printDriver()

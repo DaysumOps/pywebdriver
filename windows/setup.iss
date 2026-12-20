@@ -32,13 +32,17 @@ WizardStyle=modern
 Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
-[Dirs]
-Name: "{app}"; Permissions: users-modify;
-
 [Files]
-Source: "dist\pywebdriver\*"; DestDir: "{app}"; Permissions: users-modify; Flags: recursesubdirs ignoreversion overwritereadonly ;
+Source: "dist\pywebdriver\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion overwritereadonly ;
 Source: "service_mode\*"; DestDir: "{app}\service_mode"; Flags: ignoreversion recursesubdirs;
 Source: "{#GhostscriptInstaller}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Check: NeedsGhostscript
+
+[InstallDelete]
+Type: files; Name: "{app}\localhost+2.pem"
+Type: files; Name: "{app}\localhost+2-key.pem"
+Type: files; Name: "{app}\pywebdriver.out.log"
+Type: files; Name: "{app}\pywebdriver.err.log"
+Type: files; Name: "{app}\pywebdriver-startup-error.log"
 
 [INI]
 Filename: "{app}\config\config.ini"; Section: "flask"; Key: "sslcert"; String: "localhost+2.pem"
@@ -114,13 +118,18 @@ begin
   if CurStep = ssPostInstall then
   begin
     AppDir := ExpandConstant('{app}');
-    { Run mkcert directly for the original user. Launching the .bat helper
-      briefly opens a cmd.exe window even with SW_HIDE. }
-    ShellExecAsOriginalUser('', ExpandConstant('{app}\mkcert.exe'), '-install', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode);
-    ShellExecAsOriginalUser('', ExpandConstant('{app}\mkcert.exe'), 'localhost 127.0.0.1 ::1', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+    { Generate the certificate in the original user's LocalAppData, not in
+      the read-only installation directory. Launching the .bat helper briefly
+      opens a cmd.exe window even with SW_HIDE. }
+    if not ShellExecAsOriginalUser('', 'powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\generate_user_certificate.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
+    begin
+      MsgBox('Pywebdriver could not create its per-user TLS certificate (exit code ' + IntToStr(ErrorCode) + '). Check ' + ExpandConstant('{localappdata}') + '\Pywebdriver\certificate-setup-error.log.', mbError, MB_OK);
+      Abort;
+    end;
     if not Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + AppDir + '\service_mode\setup_service_mode.ps1" -AppDir "' + AppDir + '"', AppDir, SW_HIDE, ewWaitUntilTerminated, ErrorCode) or (ErrorCode <> 0) then
     begin
       MsgBox('Pywebdriver was installed but its supervisor service could not be configured (exit code ' + IntToStr(ErrorCode) + '). Check C:\ProgramData\Pywebdriver\service-setup-error.log and supervisor.log.', mbError, MB_OK);
+      Abort;
     end;
   end;
 end;
@@ -132,7 +141,21 @@ var
 begin
   CleanupScript := ExpandConstant('{app}\service_mode\uninstall_service_mode.ps1');
   if FileExists(CleanupScript) then
-    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + CleanupScript + '" -AppDir "' + ExpandConstant('{app}') + '"', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode)
+  begin
+    Exec('powershell.exe', '-NoProfile -ExecutionPolicy Bypass -File "' + CleanupScript + '" -AppDir "' + ExpandConstant('{app}') + '"', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode <> 0 then
+    begin
+      Result := 'The existing Pywebdriver service could not be stopped and removed. See C:\ProgramData\Pywebdriver\service-uninstall-error.log.';
+      Exit;
+    end;
+  end
   else if FileExists(ExpandConstant('{app}\uninstall.bat')) then
+  begin
     Exec(ExpandConstant('{app}\uninstall.bat'), '', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if ResultCode <> 0 then
+    begin
+      Result := 'The existing Pywebdriver installation could not be cleaned up.';
+      Exit;
+    end;
+  end;
 end;

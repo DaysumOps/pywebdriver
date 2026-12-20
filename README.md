@@ -35,6 +35,16 @@ build and deployment notes. Key points:
 - The installer stops and removes an existing Pywebdriver service, including
   the legacy NSSM-hosted Flask service, before registering the supervisor.
   Uninstalling stops and removes the service and desktop task.
+- The install directory is read-only to standard users; only Administrators
+  and SYSTEM can modify executables loaded by the LocalSystem supervisor.
+  Per-user TLS certificates, keys and rotating logs live under the signed-in
+  user's `%LOCALAPPDATA%\Pywebdriver`.
+- The supervisor stops the scheduled task through Task Scheduler, with a
+  restricted process-termination fallback. The installer verifies the HTTPS
+  port is listening and aborts on certificate, cleanup, or service errors.
+- Requested printer names are validated against installed Windows printers.
+  Temporary PDFs are removed after `printto` hands them off, on failure, and
+  after crashes, rather than accumulating in the user's temporary directory.
 - User-session virtual printer drivers such as Universal Document Converter
   require desktop mode. VFDPrinter/VFDBox is external software and requires an
   active linked VFD device; it is not bundled by this installer.

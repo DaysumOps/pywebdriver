@@ -8,6 +8,8 @@ logged-in user's desktop session so user-session print drivers keep working.
 
 import logging
 import os
+import signal
+import sys
 import time
 
 import pythoncom
@@ -114,16 +116,70 @@ class PywebdriverSupervisor(win32serviceutil.ServiceFramework):
             self._log_error('Could not monitor or start the desktop task', exc)
 
     def _stop_task(self):
+        stopped = False
         try:
             task = self._connect()
-            state = int(task.State)
+            raw_state = task.State
+            if raw_state is None:
+                raise RuntimeError('Task Scheduler returned no task state')
+            state = int(raw_state)
             if state == TASK_STATE_RUNNING or state == TASK_STATE_QUEUED:
                 LOGGER.info('Stopping the desktop task')
-                task.Stop(None)
+                # IRegisteredTask::Stop takes a LONG flags argument; zero is
+                # the only valid value (True is rejected with E_INVALIDARG).
+                task.Stop(0)
+                deadline = time.time() + 10
+                while time.time() < deadline:
+                    time.sleep(0.25)
+                    current = task.State
+                    if current is not None and int(current) not in (
+                            TASK_STATE_RUNNING, TASK_STATE_QUEUED):
+                        stopped = True
+                        break
+                if not stopped:
+                    raise RuntimeError(
+                        'Task Scheduler did not stop the desktop task')
+            else:
+                stopped = True
         except Exception as exc:
             LOGGER.error('Could not stop the desktop task: %s', exc)
         finally:
             self._reset_connection()
+        if not stopped:
+            self._terminate_application_processes()
+        return stopped
+
+    def _terminate_application_processes(self):
+        """Fallback when Task Scheduler cannot stop the interactive process."""
+        try:
+            locator = win32com.client.Dispatch(
+                'WbemScripting.SWbemLocator')
+            wmi = locator.ConnectServer('.', 'root\\cimv2')
+            processes = wmi.ExecQuery(
+                "SELECT ProcessId, ExecutablePath, CommandLine "
+                "FROM Win32_Process WHERE Name = 'pywebdriver.exe'")
+            expected = os.path.normcase(os.path.abspath(sys.executable))
+            terminated = 0
+            for process in processes:
+                executable = getattr(process, 'ExecutablePath', None)
+                command = getattr(process, 'CommandLine', None) or ''
+                if int(process.ProcessId) == os.getpid():
+                    continue
+                if '--supervisor' in command:
+                    continue
+                if executable and os.path.normcase(executable) == expected:
+                    LOGGER.warning(
+                        'Terminating orphaned interactive process %s',
+                        process.ProcessId)
+                    os.kill(int(process.ProcessId), signal.SIGTERM)
+                    terminated += 1
+            if not terminated:
+                LOGGER.error(
+                    'No orphaned interactive Pywebdriver process was found')
+            return bool(terminated)
+        except Exception as exc:
+            LOGGER.error('Could not terminate the interactive process: %s', exc)
+            return False
 
     def SvcDoRun(self):
         servicemanager.LogMsg(

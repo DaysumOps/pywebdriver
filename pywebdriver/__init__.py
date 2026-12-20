@@ -30,6 +30,19 @@ for config_file in CONFIG_PATHS:
 else:
     assert "Could not find config file (looking at {}).".format(CONFIG_PATHS)
 
+
+def _resolve_ssl_file(filename):
+    """Resolve user-owned TLS files before the installation directory."""
+    if os.path.isabs(filename):
+        return filename
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        user_file = os.path.join(local_app_data, "Pywebdriver", filename)
+        if os.path.exists(user_file):
+            return user_file
+    return filename
+
+
 config = ConfigParser()
 config.read(config_file)
 
@@ -80,14 +93,14 @@ flask_args = dict(
     threaded=True,
 )
 if config.has_option("flask", "sslcert"):
-    sslcert = config.get("flask", "sslcert")
+    sslcert = _resolve_ssl_file(config.get("flask", "sslcert"))
     if sslcert:
         import sys
 
         if not config.has_option("flask", "sslkey"):
             print("If you want SSL, you must also provide the sslkey")
             sys.exit(-1)
-        sslkey = config.get("flask", "sslkey")
+        sslkey = _resolve_ssl_file(config.get("flask", "sslkey"))
         if not os.path.exists(sslcert):
             print("SSL cert not found at", sslcert)
             sys.exit(-1)

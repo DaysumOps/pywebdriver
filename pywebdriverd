@@ -5,6 +5,96 @@ import sys
 import tempfile
 import traceback
 
+LOG_MAX_BYTES = 2 * 1024 * 1024
+LOG_BACKUPS = 3
+
+
+class _RotatingLogStream:
+    """Small text stream that keeps stdout/stderr log files bounded."""
+
+    def __init__(self, path, max_bytes=LOG_MAX_BYTES, backups=LOG_BACKUPS):
+        self._path = path
+        self._max_bytes = max_bytes
+        self._backups = backups
+        self._file = None
+        self._size = 0
+        if (os.path.exists(path) and
+                os.path.getsize(path) >= self._max_bytes):
+            self._rotate()
+        else:
+            self._file = open(
+                path, 'a', buffering=1, encoding='utf-8', errors='replace')
+            self._size = os.path.getsize(path)
+
+    def _rotate(self):
+        if self._file is not None:
+            self._file.close()
+        oldest = '{}.{}'.format(self._path, self._backups)
+        if os.path.exists(oldest):
+            os.remove(oldest)
+        for index in range(self._backups - 1, 0, -1):
+            source = '{}.{}'.format(self._path, index)
+            if os.path.exists(source):
+                os.replace(source, '{}.{}'.format(self._path, index + 1))
+        if os.path.exists(self._path):
+            os.replace(self._path, self._path + '.1')
+        self._file = open(
+            self._path, 'w', buffering=1, encoding='utf-8', errors='replace')
+        self._size = 0
+
+    def write(self, text):
+        if not isinstance(text, str):
+            raise TypeError('log stream expects text')
+        if not text:
+            return 0
+        size = len(text.encode('utf-8', 'replace'))
+        if self._size and self._size + size > self._max_bytes:
+            self._rotate()
+        written = self._file.write(text)
+        self._size += size
+        return written
+
+    def flush(self):
+        self._file.flush()
+
+    def fileno(self):
+        return self._file.fileno()
+
+    def isatty(self):
+        return False
+
+    @property
+    def closed(self):
+        return self._file.closed
+
+    @property
+    def encoding(self):
+        return self._file.encoding
+
+    @property
+    def errors(self):
+        return self._file.errors
+
+    @property
+    def name(self):
+        return self._file.name
+
+    @property
+    def mode(self):
+        return self._file.mode
+
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return False
+
+    def close(self):
+        self._file.close()
+
 
 def _is_supervisor():
     return '--supervisor' in sys.argv[1:]
@@ -24,9 +114,7 @@ def _redirect_streams():
             try:
                 if not os.path.isdir(directory):
                     os.makedirs(directory)
-                return open(
-                    os.path.join(directory, name), 'a', buffering=1,
-                    encoding='utf-8', errors='replace')
+                return _RotatingLogStream(os.path.join(directory, name))
             except OSError:
                 continue
         return open(os.devnull, 'a', encoding='utf-8')
@@ -41,8 +129,7 @@ def _redirect_streams():
 def _log_startup_error(filename):
     """Persist a traceback even when the windowed app has no streams."""
     details = traceback.format_exc()
-    details += '\nexecutable={!r}\ncwd={!r}\nargv={!r}\n\n'.format(
-        sys.executable, os.getcwd(), sys.argv)
+    details += '\nexecutable={!r}\n\n'.format(sys.executable)
     directories = [
         os.path.join(os.environ.get('ProgramData', r'C:\ProgramData'),
                      'Pywebdriver'),
@@ -55,9 +142,12 @@ def _log_startup_error(filename):
         try:
             if not os.path.isdir(directory):
                 os.makedirs(directory)
-            with open(os.path.join(directory, filename), 'a',
-                      encoding='utf-8') as log:
+            path = os.path.join(directory, filename)
+            if os.path.exists(path) and os.path.getsize(path) >= LOG_MAX_BYTES:
+                os.replace(path, path + '.1')
+            with open(path, 'a', encoding='utf-8') as log:
                 log.write(details)
+            return
         except Exception:
             continue
 
